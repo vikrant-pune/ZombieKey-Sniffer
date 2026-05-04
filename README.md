@@ -1,5 +1,10 @@
 # ZombieKey-Sniffer
 
+![Python Version](https://img.shields.io/badge/python-3.9+-blue.svg)
+![License](https://img.shields.io/badge/license-MIT-green.svg)
+![Release](https://img.shields.io/github/v/release/vikrant-pune/ZombieKey-Sniffer)
+![Security Audit](https://img.shields.io/badge/security-validated-brightgreen.svg)
+
 **Stop hunting strings, start finding threats.**
 
 `ZombieKey-Sniffer` is a local-first secret detection tool for developers and security teams who need more than regex alone. It scans source files for high-entropy credentials, validates them against official provider APIs, and tells you whether the “zombies” are still alive (`Active`) or already dead (`Revoked`).
@@ -53,24 +58,12 @@ export ZKS_ANTHROPIC_ADMIN_KEY="..."
 
 ## Example output
 
-```text
-Phase 1/2: Scanning 128 files
-Phase 2/2: Validating 6 discovered keys
+## 🔍 Preview
 
-                   ZombieKey-Sniffer — sample-project
-┏━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━┓
-┃ Location             ┃ Provider     ┃ Key (Masked) ┃ Status                   ┃ Risk Score                   ┃ Last Used ┃
-┡━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━┩
-│ app/.env:12          │ OpenAI       │ sk-proj...9x │ Active                   │ CRITICAL (High Exposure)     │ 2026-05-01│
-│ config/dev.json:48   │ Google Cloud │ AIza...Q7XZ  │ Revoked                  │ SECURE                       │ N/A       │
-│ scripts/test.sh:9    │ AWS          │ AKIA...4MNP  │ Unverified (ID Only)     │ LOW (Review Required)        │ N/A       │
-└──────────────────────┴──────────────┴──────────────┴──────────────────────────┴──────────────────────────────┴───────────┘
+![ZombieKey-Sniffer Table Output](asset/demo.png)
 
-Security Posture Summary
-Total Secrets Found: 3
-Active Threats: 1
-Files Impacted: 3
-```
+*The sniffer identifies the exact file location and validates the status of the key via live API pings.*
+
 
 ## How it works
 
