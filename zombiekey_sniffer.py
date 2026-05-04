@@ -2,16 +2,12 @@
 from __future__ import annotations
 
 import argparse
-import calendar
-import hashlib
-import hmac
 import os
 import re
 import sys
 import time
-from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -19,16 +15,20 @@ from urllib.parse import urlencode
 try:
     import requests
     from requests import Response, Session
+    from requests.exceptions import RequestException
 except ModuleNotFoundError:
     requests = None
     Response = Any  # type: ignore[assignment]
     Session = Any  # type: ignore[assignment]
+    RequestException = Exception  # type: ignore[assignment]
 
 try:
     from rich.console import Console
+    from rich.progress import BarColumn, Progress, TaskProgressColumn, TextColumn
     from rich.table import Table
 except ModuleNotFoundError:
     Console = Any  # type: ignore[assignment]
+    Progress = Any  # type: ignore[assignment]
     Table = None  # type: ignore[assignment]
 
 
@@ -50,70 +50,81 @@ SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", "node_modules", ".mypy_cach
 OPENAI_KEY_RE = re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b")
 ANTHROPIC_KEY_RE = re.compile(r"\bsk-ant-(?:api|admin)[A-Za-z0-9_-]{16,}\b")
 AWS_ACCESS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
-AWS_SECRET_NAMED_RE = re.compile(
-    r"""(?ix)
-    (?:aws_secret_access_key|AWS_SECRET_ACCESS_KEY|awsSecretAccessKey)
-    \s*[:=]\s*["']?([A-Za-z0-9/+=]{40})["']?
-    """
-)
 GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b")
+NETWORK_ERROR_STATUS = "Unverified (Network Error)"
+AWS_ID_ONLY_STATUS = "Unverified (ID Only)"
 
 
 @dataclass(frozen=True)
 class Finding:
+    """Represents a single secret-like match found at a specific file and line."""
+
     provider: str
     key: str
     source_path: Path
-    auxiliary: dict[str, str] = field(default_factory=dict)
+    source_line: int
 
 
 @dataclass
 class ScanRow:
+    """Stores the rendered result for one finding after validation and enrichment."""
+
+    location: str
     provider: str
     masked_key: str
     status: str
+    risk_score: str
     last_used: str
-    monthly_spend: str
-    numeric_spend: Decimal | None = None
+    source_file: Path
 
 
 class SafeHttpClient:
-    def __init__(self, timeout: float = 10.0, retries: int = 3) -> None:
+    """Performs provider API requests with small delays, retries, and 429 backoff."""
+
+    def __init__(self, timeout: float = 10.0, retries: int = 3, inter_call_delay: float = 0.1) -> None:
         if requests is None:
             raise RuntimeError("Missing dependency: requests. Install with `pip install -r requirements.txt`.")
         self.timeout = timeout
         self.retries = retries
+        self.inter_call_delay = inter_call_delay
         self.session = Session()
         self.session.headers.update({"User-Agent": "ZombieKey-Sniffer/1.0"})
 
     def request(self, method: str, url: str, **kwargs: Any) -> Response:
+        last_error: RequestException | None = None
         last_response: Response | None = None
         for attempt in range(self.retries):
-            response = self.session.request(method, url, timeout=self.timeout, **kwargs)
+            time.sleep(self.inter_call_delay)
+            try:
+                response = self.session.request(method, url, timeout=self.timeout, **kwargs)
+            except RequestException as exc:
+                last_error = exc
+                if attempt == self.retries - 1:
+                    raise
+                time.sleep(min(2**attempt, 2))
+                continue
+
             last_response = response
             if response.status_code != 429:
                 return response
             retry_after = response.headers.get("retry-after")
-            sleep_for = float(retry_after) if retry_after and retry_after.isdigit() else 2 ** attempt
+            sleep_for = float(retry_after) if retry_after and retry_after.isdigit() else 2**attempt
             time.sleep(min(sleep_for, 10))
-        assert last_response is not None
-        return last_response
+
+        if last_response is not None:
+            return last_response
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("Unexpected request failure.")
 
 
 class ValidatorContext:
+    """Caches optional admin lookups used to enrich active findings with metadata."""
+
     def __init__(self, client: SafeHttpClient) -> None:
         self.client = client
         self.openai_inventory: list[dict[str, Any]] | None = None
         self.anthropic_inventory: list[dict[str, Any]] | None = None
-
-
-def month_start_utc(now: datetime) -> datetime:
-    return datetime(now.year, now.month, 1, tzinfo=UTC)
-
-
-def month_end_utc(now: datetime) -> datetime:
-    _, last_day = calendar.monthrange(now.year, now.month)
-    return datetime(now.year, now.month, last_day, 23, 59, 59, tzinfo=UTC)
 
 
 def iso_date(value: datetime | None) -> str:
@@ -131,23 +142,9 @@ def parse_iso_datetime(value: str | None) -> datetime | None:
         return None
 
 
-def mask_key(key: str) -> str:
-    if len(key) <= 12:
-        return f"{key[:4]}...{key[-2:]}"
-    prefix_len = 7 if key.startswith(("sk-", "AIza")) else 4
-    return f"{key[:prefix_len]}...{key[-4:]}"
-
-
-def parse_money(value: str) -> Decimal | None:
-    if not value or value == "N/A":
-        return None
-    try:
-        return Decimal(value.replace("$", ""))
-    except InvalidOperation:
-        return None
-
-
 def iter_text_files(root: Path, max_bytes: int) -> list[Path]:
+    """Yields candidate text files under the scan root while skipping common noise directories."""
+
     files: list[Path] = []
     for path in root.rglob("*"):
         if any(part in SKIP_DIRS for part in path.parts):
@@ -165,31 +162,80 @@ def iter_text_files(root: Path, max_bytes: int) -> list[Path]:
     return files
 
 
-def scan_directory(root: Path, max_bytes: int) -> list[Finding]:
+def scan_directory(root: Path, max_bytes: int, console: Console) -> list[Finding]:
+    """Scans readable candidate files line by line and records every matching secret pattern."""
+
     findings: list[Finding] = []
-    for path in iter_text_files(root, max_bytes):
-        try:
-            content = path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
+    files = iter_text_files(root, max_bytes)
+    console.print(f"[cyan]Phase 1/2:[/cyan] Scanning {len(files)} files")
+    with Progress(
+        TextColumn("{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        console=console,
+        transient=True,
+    ) as progress:
+        task_id = progress.add_task("Scanning files", total=len(files) or 1)
+        for path in files:
+            try:
+                with path.open("r", encoding="utf-8", errors="ignore") as handle:
+                    for line_number, line in enumerate(handle, 1):
+                        findings.extend(scan_line(path, line_number, line))
+            except (OSError, UnicodeError, ValueError):
+                pass
+            progress.advance(task_id)
+    return findings
 
-        findings.extend(Finding("OpenAI", match, path) for match in OPENAI_KEY_RE.findall(content) if not match.startswith("sk-ant-"))
-        findings.extend(Finding("Anthropic", match, path) for match in ANTHROPIC_KEY_RE.findall(content))
-        findings.extend(Finding("Google Cloud", match, path) for match in GOOGLE_API_KEY_RE.findall(content))
 
-        aws_ids = AWS_ACCESS_KEY_RE.findall(content)
-        aws_secrets = AWS_SECRET_NAMED_RE.findall(content)
-        if aws_ids:
-            if aws_secrets:
-                for access_key, secret_key in zip(aws_ids, aws_secrets):
-                    findings.append(Finding("AWS", access_key, path, auxiliary={"secret_key": secret_key}))
-            else:
-                findings.extend(Finding("AWS", access_key, path) for access_key in aws_ids)
+def scan_line(path: Path, line_number: int, line: str) -> list[Finding]:
+    """Matches provider-specific secret regexes against one line of text."""
 
-    unique: dict[tuple[str, str], Finding] = {}
-    for finding in findings:
-        unique[(finding.provider, finding.key)] = finding
-    return list(unique.values())
+    matches: list[Finding] = []
+    for match in OPENAI_KEY_RE.finditer(line):
+        key = match.group(0)
+        if not key.startswith("sk-ant-"):
+            matches.append(Finding("OpenAI", key, path, line_number))
+    for match in ANTHROPIC_KEY_RE.finditer(line):
+        matches.append(Finding("Anthropic", match.group(0), path, line_number))
+    for match in AWS_ACCESS_KEY_RE.finditer(line):
+        matches.append(Finding("AWS", match.group(0), path, line_number))
+    for match in GOOGLE_API_KEY_RE.finditer(line):
+        matches.append(Finding("Google Cloud", match.group(0), path, line_number))
+    return matches
+
+
+def mask_key(key: str) -> str:
+    if len(key) <= 8:
+        return f"{key[:4]}...{key[-2:]}"
+    if key.startswith("AIza"):
+        return f"{key[:4]}...{key[-4:]}"
+    if key.startswith("sk-ant-"):
+        return f"{key[:7]}...{key[-4:]}"
+    if key.startswith("sk-"):
+        return f"{key[:7]}...{key[-4:]}"
+    return f"{key[:4]}...{key[-4:]}"
+
+
+def format_location(path: Path, line_number: int, root: Path, max_width: int = 34) -> str:
+    parent_name = path.parent.name if path.parent.name else "."
+    location = f"{parent_name}/{path.name}:{line_number}"
+
+    if len(location) <= max_width:
+        return location
+
+    line_suffix = f":{line_number}"
+    available = max_width - len(line_suffix) - 3
+    if available <= 0:
+        return f"...{line_suffix}"
+    return f"...{location[-(available + len(line_suffix)):]}"
+
+
+def risk_score_for_status(status: str) -> str:
+    if status == "Active":
+        return "[bold red]CRITICAL (High Exposure)[/bold red]"
+    if status == "Revoked":
+        return "[bold green]SECURE[/bold green]"
+    return "[bold yellow]LOW (Review Required)[/bold yellow]"
 
 
 def recursive_number_total(payload: Any) -> int:
@@ -206,117 +252,133 @@ def recursive_number_total(payload: Any) -> int:
     return 0
 
 
-def response_to_rate_limited(response: Response) -> ScanRow | None:
-    if response.status_code == 429:
-        return ScanRow("?", "?", "Rate Limited", "N/A", "N/A")
-    return None
-
-
 def openai_headers(api_key: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {api_key}"}
-
-
-def validate_openai(finding: Finding, ctx: ValidatorContext, now: datetime) -> ScanRow:
-    masked = mask_key(finding.key)
-    response = ctx.client.request("GET", "https://api.openai.com/v1/models", headers=openai_headers(finding.key))
-    if response.status_code == 429:
-        return ScanRow("OpenAI", masked, "Rate Limited", "N/A", "N/A")
-    if response.status_code in {401, 403}:
-        return ScanRow("OpenAI", masked, "Dead", "N/A", "N/A")
-    if not response.ok:
-        return ScanRow("OpenAI", masked, f"Error {response.status_code}", "N/A", "N/A")
-
-    last_used = "N/A"
-    admin_key = os.getenv("ZKS_OPENAI_ADMIN_KEY")
-    if admin_key:
-        inventory = load_openai_inventory(ctx, admin_key)
-        match = match_redacted_inventory(finding.key, inventory, "redacted_value")
-        if match and match.get("last_used_at"):
-            last_used = iso_date(datetime.fromtimestamp(match["last_used_at"], tz=UTC))
-    if last_used == "N/A":
-        last_used = f">{(now - timedelta(days=30)).strftime('%Y-%m-%d')}?"
-    return ScanRow("OpenAI", masked, "Active", last_used, "N/A")
-
-
-def load_openai_inventory(ctx: ValidatorContext, admin_key: str) -> list[dict[str, Any]]:
-    if ctx.openai_inventory is not None:
-        return ctx.openai_inventory
-
-    projects: list[dict[str, Any]] = []
-    after: str | None = None
-    while True:
-        params = {"limit": 100}
-        if after:
-            params["after"] = after
-        response = ctx.client.request(
-            "GET",
-            "https://api.openai.com/v1/organization/projects",
-            headers=openai_headers(admin_key),
-            params=params,
-        )
-        if not response.ok:
-            break
-        payload = response.json()
-        data = payload.get("data", [])
-        projects.extend(data)
-        if not payload.get("has_more") or not payload.get("last_id"):
-            break
-        after = payload["last_id"]
-
-    inventory: list[dict[str, Any]] = []
-    for project in projects:
-        project_id = project.get("id")
-        if not project_id:
-            continue
-        after = None
-        while True:
-            params = {"limit": 100}
-            if after:
-                params["after"] = after
-            response = ctx.client.request(
-                "GET",
-                f"https://api.openai.com/v1/organization/projects/{project_id}/api_keys",
-                headers=openai_headers(admin_key),
-                params=params,
-            )
-            if not response.ok:
-                break
-            payload = response.json()
-            for item in payload.get("data", []):
-                item["project_id"] = project_id
-                inventory.append(item)
-            if not payload.get("has_more") or not payload.get("last_id"):
-                break
-            after = payload["last_id"]
-
-    ctx.openai_inventory = inventory
-    return inventory
 
 
 def anthropic_headers(api_key: str) -> dict[str, str]:
     return {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
 
 
-def validate_anthropic(finding: Finding, ctx: ValidatorContext, now: datetime) -> ScanRow:
-    masked = mask_key(finding.key)
-    response = ctx.client.request("GET", "https://api.anthropic.com/v1/models", headers=anthropic_headers(finding.key))
-    if response.status_code == 429:
-        return ScanRow("Anthropic", masked, "Rate Limited", "N/A", "N/A")
-    if response.status_code in {401, 403}:
-        return ScanRow("Anthropic", masked, "Dead", "N/A", "N/A")
-    if not response.ok:
-        return ScanRow("Anthropic", masked, f"Error {response.status_code}", "N/A", "N/A")
+def verify_openai_key(client: SafeHttpClient, key: str) -> str:
+    """Checks whether an OpenAI key can access a non-billable models endpoint."""
 
-    last_used = "N/A"
-    admin_key = os.getenv("ZKS_ANTHROPIC_ADMIN_KEY")
-    if admin_key:
-        inventory = load_anthropic_inventory(ctx, admin_key)
-        match = match_redacted_inventory(finding.key, inventory, "partial_key_hint")
-        if match and match.get("id"):
-            last_used = lookup_anthropic_last_used(ctx, admin_key, match["id"], now)
-    if last_used == "N/A":
-        last_used = f">{(now - timedelta(days=30)).strftime('%Y-%m-%d')}?"
-    return ScanRow("Anthropic", masked, "Active", last_used, "N/A")
+    try:
+        response = client.request("GET", "https://api.openai.com/v1/models", headers=openai_headers(key))
+    except RequestException:
+        return NETWORK_ERROR_STATUS
+    if response.ok:
+        return "Active"
+    if response.status_code in {401, 403}:
+        return "Revoked"
+    return NETWORK_ERROR_STATUS
+
+
+def verify_anthropic_key(client: SafeHttpClient, key: str) -> str:
+    """Checks whether an Anthropic key can access a non-billable models endpoint."""
+
+    try:
+        response = client.request("GET", "https://api.anthropic.com/v1/models", headers=anthropic_headers(key))
+    except RequestException:
+        return NETWORK_ERROR_STATUS
+    if response.ok:
+        return "Active"
+    if response.status_code in {401, 403}:
+        return "Revoked"
+    return NETWORK_ERROR_STATUS
+
+
+def verify_google_key(client: SafeHttpClient, key: str) -> str:
+    """Checks whether a Google API key is accepted by the Identity Toolkit config endpoint."""
+
+    try:
+        response = client.request(
+            "GET",
+            "https://www.googleapis.com/identitytoolkit/v3/relyingparty/getProjectConfig",
+            params={"key": key},
+        )
+    except RequestException:
+        return NETWORK_ERROR_STATUS
+
+    if response.status_code == 200:
+        return "Active"
+
+    body_text = response.text.lower()
+    if response.status_code in {400, 403} and "api key not valid" in body_text:
+        return "Revoked"
+
+    return NETWORK_ERROR_STATUS
+
+
+def verify_aws_key(_: str) -> str:
+    """Marks AWS access key IDs as ID-only because live verification needs the secret key too."""
+
+    return AWS_ID_ONLY_STATUS
+
+
+def load_openai_inventory(ctx: ValidatorContext, admin_key: str) -> list[dict[str, Any]]:
+    if ctx.openai_inventory is not None:
+        return ctx.openai_inventory
+
+    inventory: list[dict[str, Any]] = []
+    after: str | None = None
+    while True:
+        params = {"limit": 100}
+        if after:
+            params["after"] = after
+        try:
+            response = ctx.client.request(
+                "GET",
+                "https://api.openai.com/v1/organization/projects",
+                headers=openai_headers(admin_key),
+                params=params,
+            )
+        except RequestException:
+            break
+        if not response.ok:
+            break
+
+        payload = response.json()
+        for project in payload.get("data", []):
+            project_id = project.get("id")
+            if not project_id:
+                continue
+            inventory.extend(load_openai_project_keys(ctx, admin_key, project_id))
+        if not payload.get("has_more") or not payload.get("last_id"):
+            break
+        after = payload["last_id"]
+
+    ctx.openai_inventory = inventory
+    return inventory
+
+
+def load_openai_project_keys(ctx: ValidatorContext, admin_key: str, project_id: str) -> list[dict[str, Any]]:
+    project_keys: list[dict[str, Any]] = []
+    after: str | None = None
+    while True:
+        params = {"limit": 100}
+        if after:
+            params["after"] = after
+        try:
+            response = ctx.client.request(
+                "GET",
+                f"https://api.openai.com/v1/organization/projects/{project_id}/api_keys",
+                headers=openai_headers(admin_key),
+                params=params,
+            )
+        except RequestException:
+            break
+        if not response.ok:
+            break
+
+        payload = response.json()
+        for item in payload.get("data", []):
+            item["project_id"] = project_id
+            project_keys.append(item)
+        if not payload.get("has_more") or not payload.get("last_id"):
+            break
+        after = payload["last_id"]
+    return project_keys
 
 
 def load_anthropic_inventory(ctx: ValidatorContext, admin_key: str) -> list[dict[str, Any]]:
@@ -329,14 +391,18 @@ def load_anthropic_inventory(ctx: ValidatorContext, admin_key: str) -> list[dict
         params = {"limit": 100}
         if after_id:
             params["after_id"] = after_id
-        response = ctx.client.request(
-            "GET",
-            "https://api.anthropic.com/v1/organizations/api_keys",
-            headers=anthropic_headers(admin_key),
-            params=params,
-        )
+        try:
+            response = ctx.client.request(
+                "GET",
+                "https://api.anthropic.com/v1/organizations/api_keys",
+                headers=anthropic_headers(admin_key),
+                params=params,
+            )
+        except RequestException:
+            break
         if not response.ok:
             break
+
         payload = response.json()
         inventory.extend(payload.get("data", []))
         if not payload.get("has_more") or not payload.get("last_id"):
@@ -349,136 +415,30 @@ def load_anthropic_inventory(ctx: ValidatorContext, admin_key: str) -> list[dict
 
 def lookup_anthropic_last_used(ctx: ValidatorContext, admin_key: str, api_key_id: str, now: datetime) -> str:
     params = [
-        ("starting_at", month_start_utc(now).isoformat().replace("+00:00", "Z")),
+        ("starting_at", datetime(now.year, now.month, 1, tzinfo=UTC).isoformat().replace("+00:00", "Z")),
         ("ending_at", now.astimezone(UTC).isoformat().replace("+00:00", "Z")),
         ("bucket_width", "1d"),
         ("api_key_ids[]", api_key_id),
     ]
-    response = ctx.client.request(
-        "GET",
-        f"https://api.anthropic.com/v1/organizations/usage_report/messages?{urlencode(params)}",
-        headers=anthropic_headers(admin_key),
-    )
+    try:
+        response = ctx.client.request(
+            "GET",
+            f"https://api.anthropic.com/v1/organizations/usage_report/messages?{urlencode(params)}",
+            headers=anthropic_headers(admin_key),
+        )
+    except RequestException:
+        return "N/A"
     if not response.ok:
         return "N/A"
-    payload = response.json()
-    buckets = payload.get("data", [])
-    for bucket in reversed(buckets):
+
+    for bucket in reversed(response.json().get("data", [])):
         if recursive_number_total(bucket) > 0:
-            bucket_start = (
-                bucket.get("bucket_start")
-                or bucket.get("starting_at")
-                or bucket.get("start_time")
+            parsed = parse_iso_datetime(
+                bucket.get("bucket_start") or bucket.get("starting_at") or bucket.get("start_time")
             )
-            parsed = parse_iso_datetime(bucket_start)
             if parsed:
                 return iso_date(parsed)
     return "Never"
-
-
-def validate_google_cloud(finding: Finding, ctx: ValidatorContext) -> ScanRow:
-    masked = mask_key(finding.key)
-    oauth_token = os.getenv("ZKS_GCP_OAUTH_TOKEN")
-    if not oauth_token:
-        return ScanRow("Google Cloud", masked, "Unknown", "N/A", "N/A")
-    response = ctx.client.request(
-        "GET",
-        "https://apikeys.googleapis.com/v2/keys:lookupKey",
-        headers={"Authorization": f"Bearer {oauth_token}"},
-        params={"keyString": finding.key},
-    )
-    if response.status_code == 429:
-        return ScanRow("Google Cloud", masked, "Rate Limited", "N/A", "N/A")
-    if response.status_code == 404:
-        return ScanRow("Google Cloud", masked, "Dead", "N/A", "N/A")
-    if response.ok:
-        return ScanRow("Google Cloud", masked, "Active", "N/A", "N/A")
-    return ScanRow("Google Cloud", masked, f"Error {response.status_code}", "N/A", "N/A")
-
-
-def _sign(key: bytes, msg: str) -> bytes:
-    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
-
-
-def aws_sigv4_headers(access_key: str, secret_key: str, service: str, region: str, host: str, query: str) -> dict[str, str]:
-    now = datetime.now(UTC)
-    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
-    date_stamp = now.strftime("%Y%m%d")
-    canonical_request = "\n".join(
-        [
-            "GET",
-            "/",
-            query,
-            f"host:{host}\n" f"x-amz-date:{amz_date}\n",
-            "host;x-amz-date",
-            hashlib.sha256(b"").hexdigest(),
-        ]
-    )
-    credential_scope = f"{date_stamp}/{region}/{service}/aws4_request"
-    string_to_sign = "\n".join(
-        [
-            "AWS4-HMAC-SHA256",
-            amz_date,
-            credential_scope,
-            hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
-        ]
-    )
-    signing_key = _sign(_sign(_sign(_sign(f"AWS4{secret_key}".encode("utf-8"), date_stamp), region), service), "aws4_request")
-    signature = hmac.new(signing_key, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
-    authorization = (
-        "AWS4-HMAC-SHA256 "
-        f"Credential={access_key}/{credential_scope}, "
-        "SignedHeaders=host;x-amz-date, "
-        f"Signature={signature}"
-    )
-    return {"x-amz-date": amz_date, "Authorization": authorization}
-
-
-def aws_get(ctx: ValidatorContext, access_key: str, secret_key: str, service: str, region: str, params: dict[str, str]) -> Response:
-    host = f"{service}.{region}.amazonaws.com"
-    query = urlencode(sorted(params.items()))
-    headers = aws_sigv4_headers(access_key, secret_key, service, region, host, query)
-    return ctx.client.request("GET", f"https://{host}/?{query}", headers=headers)
-
-
-def validate_aws(finding: Finding, ctx: ValidatorContext) -> ScanRow:
-    masked = mask_key(finding.key)
-    secret_key = finding.auxiliary.get("secret_key")
-    if not secret_key:
-        return ScanRow("AWS", masked, "Unknown", "N/A", "N/A")
-
-    identity_response = aws_get(
-        ctx,
-        finding.key,
-        secret_key,
-        service="sts",
-        region="us-east-1",
-        params={"Action": "GetCallerIdentity", "Version": "2011-06-15"},
-    )
-    if identity_response.status_code == 429:
-        return ScanRow("AWS", masked, "Rate Limited", "N/A", "N/A")
-    if identity_response.status_code in {401, 403} or "InvalidClientTokenId" in identity_response.text:
-        return ScanRow("AWS", masked, "Dead", "N/A", "N/A")
-    if not identity_response.ok:
-        return ScanRow("AWS", masked, f"Error {identity_response.status_code}", "N/A", "N/A")
-
-    last_used = "N/A"
-    last_used_response = aws_get(
-        ctx,
-        finding.key,
-        secret_key,
-        service="iam",
-        region="us-east-1",
-        params={
-            "Action": "GetAccessKeyLastUsed",
-            "Version": "2010-05-08",
-            "AccessKeyId": finding.key,
-        },
-    )
-    if last_used_response.ok:
-        match = re.search(r"<LastUsedDate>([^<]+)</LastUsedDate>", last_used_response.text)
-        last_used = iso_date(parse_iso_datetime(match.group(1))) if match else "Never"
-    return ScanRow("AWS", masked, "Active", last_used, "N/A")
 
 
 def match_redacted_inventory(full_key: str, inventory: list[dict[str, Any]], field_name: str) -> dict[str, Any] | None:
@@ -492,65 +452,137 @@ def match_redacted_inventory(full_key: str, inventory: list[dict[str, Any]], fie
     return None
 
 
-def build_rows(findings: list[Finding], ctx: ValidatorContext, now: datetime) -> list[ScanRow]:
+def enrich_last_used(finding: Finding, ctx: ValidatorContext, status: str, now: datetime) -> str:
+    """Adds optional last-used metadata for active keys when admin credentials are available."""
+
+    if status != "Active":
+        return "N/A"
+
+    if finding.provider == "OpenAI":
+        admin_key = os.getenv("ZKS_OPENAI_ADMIN_KEY")
+        if not admin_key:
+            return "N/A"
+        inventory = load_openai_inventory(ctx, admin_key)
+        match = match_redacted_inventory(finding.key, inventory, "redacted_value")
+        if match and match.get("last_used_at"):
+            return iso_date(datetime.fromtimestamp(match["last_used_at"], tz=UTC))
+        return "N/A"
+
+    if finding.provider == "Anthropic":
+        admin_key = os.getenv("ZKS_ANTHROPIC_ADMIN_KEY")
+        if not admin_key:
+            return "N/A"
+        inventory = load_anthropic_inventory(ctx, admin_key)
+        match = match_redacted_inventory(finding.key, inventory, "partial_key_hint")
+        if match and match.get("id"):
+            return lookup_anthropic_last_used(ctx, admin_key, match["id"], now)
+        return "N/A"
+
+    return "N/A"
+
+
+def build_row(finding: Finding, root: Path, ctx: ValidatorContext, now: datetime) -> ScanRow:
+    """Builds a display row by validating one finding and computing its risk score."""
+
+    if finding.provider == "OpenAI":
+        status = verify_openai_key(ctx.client, finding.key)
+    elif finding.provider == "Anthropic":
+        status = verify_anthropic_key(ctx.client, finding.key)
+    elif finding.provider == "Google Cloud":
+        status = verify_google_key(ctx.client, finding.key)
+    else:
+        status = verify_aws_key(finding.key)
+
+    row = ScanRow(
+        location=format_location(finding.source_path, finding.source_line, root),
+        provider=finding.provider,
+        masked_key=mask_key(finding.key),
+        status=status,
+        risk_score=risk_score_for_status(status),
+        last_used=enrich_last_used(finding, ctx, status, now),
+        source_file=finding.source_path,
+    )
+    return row
+
+
+def build_rows(findings: list[Finding], root: Path, ctx: ValidatorContext, now: datetime) -> list[ScanRow]:
+    """Validates all discovered findings while reporting visible progress to the terminal."""
+
     rows: list[ScanRow] = []
-    for finding in findings:
-        if finding.provider == "OpenAI":
-            rows.append(validate_openai(finding, ctx, now))
-        elif finding.provider == "Anthropic":
-            rows.append(validate_anthropic(finding, ctx, now))
-        elif finding.provider == "AWS":
-            rows.append(validate_aws(finding, ctx))
-        elif finding.provider == "Google Cloud":
-            rows.append(validate_google_cloud(finding, ctx))
-    for row in rows:
-        row.numeric_spend = parse_money(row.monthly_spend)
+    console = Console()
+    console.print(f"[cyan]Phase 2/2:[/cyan] Validating {len(findings)} discovered keys")
+    with Progress(
+        TextColumn("{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        console=console,
+        transient=True,
+    ) as progress:
+        task_id = progress.add_task("Validating keys", total=len(findings) or 1)
+        for finding in findings:
+            rows.append(build_row(finding, root, ctx, now))
+            progress.advance(task_id)
     return rows
 
 
-def savings_total(rows: list[ScanRow], now: datetime) -> Decimal:
-    cutoff = now - timedelta(days=30)
-    total = Decimal("0")
-    for row in rows:
-        if row.status != "Active" or row.numeric_spend is None:
-            continue
-        if row.last_used in {"Never", "N/A"}:
-            total += row.numeric_spend
-            continue
-        try:
-            last_used = datetime.strptime(row.last_used, "%Y-%m-%d").replace(tzinfo=UTC)
-        except ValueError:
-            continue
-        if last_used < cutoff:
-            total += row.numeric_spend
-    return total
+def security_summary(rows: list[ScanRow]) -> tuple[int, int, int]:
+    """Summarizes overall exposure counts for the final footer."""
+
+    total_secrets = len(rows)
+    active_threats = sum(1 for row in rows if row.status == "Active")
+    files_impacted = len({row.source_file.resolve() for row in rows})
+    return total_secrets, active_threats, files_impacted
 
 
-def render(rows: list[ScanRow], root: Path, console: Console, now: datetime) -> None:
+def render(rows: list[ScanRow], root: Path, console: Console) -> None:
+    """Renders the final table with location-first emphasis and a posture summary footer."""
+
     if Table is None:
         raise RuntimeError("Missing dependency: rich. Install with `pip install -r requirements.txt`.")
-    table = Table(title=f"ZombieKey-Sniffer — {root}")
+
+    root_label = root.name or root.resolve().parent.name or str(root)
+    table = Table(title=f"ZombieKey-Sniffer — {root_label}")
+    table.add_column("Location", style="bold white", no_wrap=True)
     table.add_column("Provider")
     table.add_column("Key (Masked)")
     table.add_column("Status")
+    table.add_column("Risk Score")
     table.add_column("Last Used")
-    table.add_column("Monthly Spend", justify="right")
 
     for row in rows:
-        table.add_row(row.provider, row.masked_key, row.status, row.last_used, row.monthly_spend)
+        table.add_row(
+            row.location,
+            row.provider,
+            row.masked_key,
+            row.status,
+            row.risk_score,
+            row.last_used,
+        )
 
     console.print(table)
-    console.print(f"Potential Monthly Savings: ${savings_total(rows, now):.2f}")
+    total_secrets, active_threats, files_impacted = security_summary(rows)
+    console.print("[bold]Security Posture Summary[/bold]")
+    console.print(f"Total Secrets Found: {total_secrets}")
+    console.print(f"Active Threats: {active_threats}")
+    console.print(f"Files Impacted: {files_impacted}")
+    console.print("Note: AWS access key IDs require the matching secret key for a live validation check.")
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Local-only API key scanner with safe validation.")
-    parser.add_argument("directory", type=Path, help="Directory to scan recursively.")
-    parser.add_argument("--max-file-mb", type=int, default=2, help="Skip files larger than this size.")
+    """Defines the command-line interface for selecting a scan target and file-size limits."""
+
+    parser = argparse.ArgumentParser(
+        description="Scan a local directory for likely API keys and validate them safely against official provider endpoints.",
+        epilog="Example: python3 zombiekey_sniffer.py ./my-project --max-file-mb 4",
+    )
+    parser.add_argument("directory", type=Path, help="Local directory to scan recursively.")
+    parser.add_argument("--max-file-mb", type=int, default=2, help="Skip files larger than this many megabytes.")
     return parser.parse_args()
 
 
 def main() -> int:
+    """Runs the CLI workflow from argument parsing through scan, validation, and reporting."""
+
     args = parse_args()
     if requests is None or Table is None:
         missing = []
@@ -560,22 +592,25 @@ def main() -> int:
             missing.append("rich")
         print(f"Missing dependencies: {', '.join(missing)}. Install with `pip install -r requirements.txt`.", file=sys.stderr)
         return 1
+
     root = args.directory.expanduser().resolve()
     if not root.exists() or not root.is_dir():
         print(f"Directory not found: {root}", file=sys.stderr)
         return 1
 
-    findings = scan_directory(root, max_bytes=args.max_file_mb * 1024 * 1024)
     console = Console()
+    findings = scan_directory(root, max_bytes=args.max_file_mb * 1024 * 1024, console=console)
     if not findings:
         console.print("No supported key patterns found.")
-        console.print("Potential Monthly Savings: $0.00")
+        console.print("[bold]Security Posture Summary[/bold]")
+        console.print("Total Secrets Found: 0")
+        console.print("Active Threats: 0")
+        console.print("Files Impacted: 0")
         return 0
 
     now = datetime.now(UTC)
-    client = SafeHttpClient()
-    rows = build_rows(findings, ValidatorContext(client), now)
-    render(rows, root, console, now)
+    rows = build_rows(findings, root, ValidatorContext(SafeHttpClient()), now)
+    render(rows, root, console)
     return 0
 
 
